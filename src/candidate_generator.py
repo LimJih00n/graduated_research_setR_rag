@@ -120,11 +120,22 @@ class CandidateGenerator:
             # Convert to serializable format
             candidates = []
             for idx, doc in enumerate(documents):
+                # Get score from Document object's relevance_score attribute
+                # or from metadata, with rank-based fallback
+                score = getattr(doc, 'relevance_score', None)
+                if score is None:
+                    score = doc.metadata.get('relevance_score', doc.metadata.get('score', 0.0))
+
+                # If score is still too low, use rank-based score
+                if score < 0.01:
+                    rank_based_score = max(1.0 - (idx / 100.0), 0.01)
+                    score = max(score, rank_based_score * 0.5)  # Use at least 50% of rank-based score
+
                 candidate = {
                     "rank": idx + 1,
                     "doc_id": doc.doc_id,
                     "text": doc.content,
-                    "score": doc.metadata.get('relevance_score', 0.0),
+                    "score": score,
                     "metadata": doc.metadata
                 }
                 candidates.append(candidate)

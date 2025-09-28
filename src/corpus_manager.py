@@ -334,8 +334,10 @@ class UnifiedCorpusManager:
                     'dense_rank': float('inf'),
                     'sparse_rank': float('inf')
                 }
+            # Store actual score (not just RRF)
             combined_scores[doc_key]['dense_score'] = result.score * alpha
             combined_scores[doc_key]['dense_rank'] = rank + 1
+            combined_scores[doc_key]['original_dense_score'] = result.score
 
         # Process BM25 results
         for rank, result in enumerate(bm25_results):
@@ -348,21 +350,32 @@ class UnifiedCorpusManager:
                     'dense_rank': float('inf'),
                     'sparse_rank': float('inf')
                 }
+            # Store actual score (not just RRF)
             combined_scores[doc_key]['sparse_score'] = result.score * (1 - alpha)
             combined_scores[doc_key]['sparse_rank'] = rank + 1
+            combined_scores[doc_key]['original_sparse_score'] = result.score
 
             # Update result object if BM25 has better metadata
             if 'result' not in combined_scores[doc_key] or not combined_scores[doc_key]['result'].metadata:
                 combined_scores[doc_key]['result'] = result
 
         # Calculate final scores using RRF
-        k = 60  # RRF constant
+        k = 10  # RRF constant (reduced from 60 for better score differentiation)
         final_results = []
 
         for doc_key, scores in combined_scores.items():
-            # RRF score calculation
-            rrf_score = (1.0 / (k + scores['dense_rank'])) * alpha + \
-                       (1.0 / (k + scores['sparse_rank'])) * (1 - alpha)
+            # RRF score calculation with inf handling
+            dense_rank = scores['dense_rank'] if scores['dense_rank'] != float('inf') else 1000
+            sparse_rank = scores['sparse_rank'] if scores['sparse_rank'] != float('inf') else 1000
+
+            # Use actual scores if available, otherwise use RRF
+            if scores['dense_score'] > 0 or scores['sparse_score'] > 0:
+                # Weighted combination of actual scores
+                rrf_score = scores['dense_score'] + scores['sparse_score']
+            else:
+                # Fallback to RRF if no actual scores
+                rrf_score = (1.0 / (k + dense_rank)) * alpha + \
+                           (1.0 / (k + sparse_rank)) * (1 - alpha)
 
             # Create final result
             result = scores['result']
@@ -383,16 +396,27 @@ class UnifiedCorpusManager:
 
         documents = []
         for idx, result in enumerate(search_results):
+            # Calculate effective relevance score
+            # Use actual score if available and reasonable
+            relevance = result.score if result.score and result.score > 0.01 else None
+
+            # If score is too low or missing, use rank-based scoring
+            if relevance is None or relevance < 0.01:
+                # Top-ranked documents get higher scores
+                relevance = max(1.0 - (idx / 100.0), 0.1)
+
             doc = Document(
                 doc_id=result.metadata.get('id', f"doc_{idx}"),
                 content=result.text,
                 modality=ModalityType.TEXT,
                 metadata={
                     **result.metadata,
-                    'relevance_score': result.score,
+                    'relevance_score': result.score,  # Keep original score in metadata
+                    'rank': idx + 1,
                     'chunk_idx': getattr(result, 'chunk_idx', None),
                     'retriever': 'corpus_manager'
-                }
+                },
+                relevance_score=relevance  # Set the actual relevance_score field
             )
             documents.append(doc)
 

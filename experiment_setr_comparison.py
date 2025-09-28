@@ -381,12 +381,27 @@ class SETRExperiment:
             # CandidateSet을 Document 리스트로 변환
             documents = []
             for i, candidate in enumerate(candidate_set.candidates):
+                # 순위 기반 점수 계산 (상위 문서일수록 높은 점수)
+                # 1위: 1.0, 10위: 0.91, 50위: 0.51, 100위: 0.01
+                rank_based_score = max(1.0 - (i / 100.0), 0.01)
+
+                # 실제 검색 점수가 있으면 우선 사용, 없으면 순위 기반 점수
+                actual_score = candidate.get('score', None)
+                if actual_score is not None and actual_score > 0:
+                    # 실제 점수가 너무 낮으면 (< 0.01) 순위 기반 점수와 평균
+                    if actual_score < 0.01:
+                        relevance_score = (actual_score + rank_based_score) / 2
+                    else:
+                        relevance_score = actual_score
+                else:
+                    relevance_score = rank_based_score
+
                 doc = Document(
                     doc_id=candidate.get('doc_id', f"wiki_{i}"),
                     content=candidate.get('text', ''),
                     metadata=candidate.get('metadata', {}),
                     modality=ModalityType.TEXT,
-                    relevance_score=candidate.get('score', 0.5)
+                    relevance_score=relevance_score
                 )
                 documents.append(doc)
 
