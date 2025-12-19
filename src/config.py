@@ -40,6 +40,8 @@ class OptimizationConfig:
     optimization_method: str = "greedy"  # greedy, two_opt, dpp
     max_iterations: int = 100
     early_stopping: bool = True
+    enable_2opt: bool = False  # Disabled for better efficiency (results-20251028 setting)
+    max_2opt_iterations: int = 10  # Maximum 2-opt swap iterations
 
 
 @dataclass

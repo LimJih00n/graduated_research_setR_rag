@@ -81,8 +81,8 @@ class PoCExperiment:
 
         # 6. GPT Answer Generator (for actual answer generation)
         try:
-            self.answer_generator = GPTAnswerGenerator(model="gpt-4o-mini")  # Use gpt-4o-mini for cost efficiency
-            logger.info("✅ GPT-4o-mini answer generator initialized")
+            self.answer_generator = GPTAnswerGenerator(model="gpt-5-nano")  # Use gpt-5-nano for cost efficiency
+            logger.info("✅ GPT-5-nano answer generator initialized")
         except Exception as e:
             logger.warning(f"Could not initialize GPT answer generator: {e}")
             logger.warning("Please set OPENAI_API_KEY environment variable to enable answer generation")

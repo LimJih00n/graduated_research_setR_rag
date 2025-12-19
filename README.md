@@ -2,6 +2,13 @@
 
 **Set Selection 기반 다중모달 검색 증강 생성 시스템**
 
+> ⚠️ **먼저 읽어보세요!**
+>
+> 📋 **최신 작업 로그**: **[`worklog/`](./worklog/)** 폴더에서 최근 작업 내용을 확인하세요!
+>
+> 📅 프로젝트의 실험 계획과 진행 상황은 **[`plan/`](./plan/)** 폴더를 확인하세요.
+
+
 ## 📌 프로젝트 개요
 
 SETR (Shifting from Ranking to Set Selection for Retrieval Augmented Generation) 논문을 기반으로 한 차세대 MultiModal RAG 시스템입니다. 전통적인 Top-k 랭킹 방식을 넘어서 정보 요구사항 기반 집합 선택을 통해 검색 품질과 효율성을 극대화합니다.
@@ -71,9 +78,20 @@ py test_core_functionality.py
 ```
 SetSelection_MultiModal_RAG/
 ├── src/                # 핵심 소스 코드
-├── datasets/           # 데이터셋
-├── tests/             # 테스트 스크립트
+│   ├── rl_policy.py    # RL Policy Network
+│   ├── rl_agent.py     # RL Training Agent
+│   ├── fl_greedy.py    # Facility Location Greedy
+│   └── ...
+├── plan/              # 📋 실험 계획 및 분석 (먼저 확인!)
+│   
+│   
+├── datasets/          # 데이터셋
+├── results/           # 실험 결과
+├── models/            # 학습된 모델
 ├── worklog/           # 작업 문서 및 로그
+├── train_rl_selector.py      # RL 학습 스크립트
+├── split_musique_data.py     # 데이터 분할
+├── compare_fixed_vs_rl.py    # 성능 비교
 └── README.md          # 이 파일
 ```
 

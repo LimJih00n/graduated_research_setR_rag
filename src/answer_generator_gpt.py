@@ -29,7 +29,7 @@ try:
     HAS_OPENAI = True
 except ImportError:
     HAS_OPENAI = False
-    print("⚠️ OpenAI 라이브러리가 없습니다. 설치: pip install openai")
+    print("WARNING: OpenAI library not found. Install with: pip install openai")
 
 from .data_structures import Document
 
@@ -47,13 +47,20 @@ class GeneratedAnswer:
 class GPTAnswerGenerator:
     """GPT API 기반 답변 생성기"""
 
-    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-3.5-turbo"):
+    def __init__(self, api_key: Optional[str] = None, model: str = "gpt-5-nano", use_lambda: bool = False, use_together: bool = False):
         """
         Args:
-            api_key: OpenAI API 키 (환경변수 OPENAI_API_KEY로도 설정 가능)
-            model: 사용할 모델 ("gpt-3.5-turbo", "gpt-4", "gpt-4-turbo-preview")
+            api_key: API 키 (환경변수에서 자동 로드)
+            model: 사용할 모델
+                   OpenAI: "gpt-5-nano", "gpt-4o-mini", "gpt-4", "gpt-3.5-turbo"
+                   Lambda: "llama-3.1-8b-instruct", "llama-3.1-70b-instruct"
+                   Together: "meta-llama/Meta-Llama-3.1-8B-Instruct", "meta-llama/Llama-3.1-70B-Instruct"
+            use_lambda: Lambda Labs API 사용 여부 (현재 timeout 문제로 비추천)
+            use_together: Together AI 사용 여부 (추천! 안정적이고 저렴)
         """
         self.model_name = model
+        self.use_lambda = use_lambda
+        self.use_together = use_together
 
         if not HAS_OPENAI:
             raise ImportError("OpenAI 라이브러리가 필요합니다. pip install openai")
@@ -62,47 +69,112 @@ class GPTAnswerGenerator:
         if api_key:
             self.api_key = api_key
         else:
-            self.api_key = os.getenv("OPENAI_API_KEY")
-            if not self.api_key:
-                # Try loading from .env file again
-                try:
-                    from dotenv import load_dotenv
-                    load_dotenv()
-                    self.api_key = os.getenv("OPENAI_API_KEY")
-                except:
-                    pass
+            if use_together:
+                # Together AI API 키
+                self.api_key = os.getenv("TOGETHER_API_KEY")
+                if not self.api_key:
+                    try:
+                        from dotenv import load_dotenv
+                        load_dotenv()
+                        self.api_key = os.getenv("TOGETHER_API_KEY")
+                    except:
+                        pass
+            elif use_lambda:
+                # Lambda API 키
+                self.api_key = os.getenv("LAMBDA_API_KEY")
+                if not self.api_key:
+                    try:
+                        from dotenv import load_dotenv
+                        load_dotenv()
+                        self.api_key = os.getenv("LAMBDA_API_KEY")
+                    except:
+                        pass
+            else:
+                # OpenAI API 키
+                self.api_key = os.getenv("OPENAI_API_KEY")
+                if not self.api_key:
+                    try:
+                        from dotenv import load_dotenv
+                        load_dotenv()
+                        self.api_key = os.getenv("OPENAI_API_KEY")
+                    except:
+                        pass
 
         if not self.api_key:
+            if use_together:
+                api_name = "Together AI"
+                env_var = "TOGETHER_API_KEY"
+            elif use_lambda:
+                api_name = "Lambda"
+                env_var = "LAMBDA_API_KEY"
+            else:
+                api_name = "OpenAI"
+                env_var = "OPENAI_API_KEY"
             raise ValueError(
-                "OpenAI API 키가 필요합니다. "
-                "환경변수 OPENAI_API_KEY를 설정하거나 api_key 파라미터로 전달하세요."
+                f"{api_name} API 키가 필요합니다. "
+                f"환경변수 {env_var}를 설정하거나 api_key 파라미터로 전달하세요."
             )
 
         # OpenAI 클라이언트 초기화
-        self.client = OpenAI(api_key=self.api_key)
+        # Together AI와 Lambda Labs API는 OpenAI-compatible이므로 base_url만 변경
+        try:
+            if use_together:
+                self.client = OpenAI(
+                    api_key=self.api_key,
+                    base_url="https://api.together.xyz/v1",
+                    timeout=60.0,
+                    max_retries=2
+                )
+                print(f"Together AI Answer Generator initialized successfully (model: {model})")
+            elif use_lambda:
+                self.client = OpenAI(
+                    api_key=self.api_key,
+                    base_url="https://api.lambdalabs.com/v1",
+                    timeout=60.0,
+                    max_retries=2
+                )
+                print(f"Lambda Answer Generator initialized successfully (model: {model})")
+            else:
+                self.client = OpenAI(
+                    api_key=self.api_key,
+                    timeout=60.0,
+                    max_retries=2
+                )
+                print(f"GPT Answer Generator initialized successfully (model: {model})")
+            print(f"  -> Timeout: 60s, Client retries: 2")
+        except Exception as e:
+            print(f"[ERROR] Failed to initialize client: {type(e).__name__}: {e}")
+            raise
 
-        print(f"✅ GPT Answer Generator 초기화 완료 (모델: {model})")
-
-    def generate_answer(self, question: str, documents: List[Document]) -> GeneratedAnswer:
+    def generate_answer(self, question: str, documents: List[Document],
+                       question_type: Optional[str] = None) -> GeneratedAnswer:
         """
         검색된 문서를 기반으로 GPT로 답변 생성
 
         Args:
             question: 사용자 질문
             documents: 검색된 문서 리스트
+            question_type: 질문 타입 (bridge, comparison 등)
 
         Returns:
             GeneratedAnswer: 생성된 답변
         """
 
+        # 문서를 relevance score로 정렬 (높은 것부터)
+        sorted_docs = sorted(documents, key=lambda d: d.relevance_score, reverse=True)
+
         # 컨텍스트 생성
-        context = self._create_context(documents)
+        context = self._create_context(sorted_docs, question_type)
 
         # GPT로 답변 생성
         try:
-            answer, tokens_used, cost = self._generate_with_gpt(question, context)
+            answer, tokens_used, cost = self._generate_with_gpt(question, context, question_type)
         except Exception as e:
-            print(f"⚠️ GPT API 오류: {e}")
+            import traceback
+            print(f"[WARNING] GPT API error (after 3 retries): {type(e).__name__}: {e}")
+            # Uncomment for debugging:
+            # traceback.print_exc()
+
             # 폴백: 간단한 추출
             answer = self._fallback_extraction(question, context)
             tokens_used = 0
@@ -113,76 +185,192 @@ class GPTAnswerGenerator:
             answer=answer,
             context_used=context[:500] + "..." if len(context) > 500 else context,
             model_name=self.model_name,
-            num_docs_used=len(documents),
+            num_docs_used=len(sorted_docs),
             tokens_used=tokens_used,
             cost=cost
         )
 
-    def _create_context(self, documents: List[Document]) -> str:
-        """문서 리스트를 하나의 컨텍스트 문자열로 변환"""
+    def _create_context(self, documents: List[Document], question_type: Optional[str] = None) -> str:
+        """문서 리스트를 하나의 컨텍스트 문자열로 변환
+
+        - 문서 제목 포함
+        - Relevance score 표시
+        - Multi-hop 질문의 경우 연결 힌트 추가
+        """
         context_parts = []
 
         for i, doc in enumerate(documents, 1):
-            # 각 문서를 번호를 붙여서 추가
-            context_parts.append(f"[Document {i}]\n{doc.content}")
+            # 문서 제목 추출
+            title = doc.metadata.get('title', f'Document {i}') if doc.metadata else f'Document {i}'
+
+            # 문서 헤더 생성 (제목과 relevance score 포함)
+            header = f"[Document {i}: {title}] (Relevance: {doc.relevance_score:.3f})"
+
+            # 전체 문서 컨텍스트 구성 (No truncation - use full content)
+            content = doc.content.strip()
+            doc_context = f"{header}\n{content}"
+            context_parts.append(doc_context)
+
+        # Bridge/Comparison 질문의 경우 힌트 추가
+        if question_type == "bridge" and len(context_parts) > 1:
+            context_parts.insert(0, "💡 Hint: This is a bridge question. Look for connections between entities across documents.")
+        elif question_type == "comparison" and len(context_parts) > 1:
+            context_parts.insert(0, "💡 Hint: This is a comparison question. Compare information about multiple entities.")
 
         return "\n\n".join(context_parts)
 
-    def _generate_with_gpt(self, question: str, context: str) -> tuple[str, int, float]:
-        """GPT API로 답변 생성"""
+    def _generate_with_gpt(self, question: str, context: str, question_type: Optional[str] = None, max_retries: int = 3) -> tuple[str, int, float]:
+        """GPT API로 답변 생성 (재시도 로직 포함)"""
 
-        # 시스템 프롬프트
-        system_prompt = """You are a helpful assistant that answers questions based on the provided context.
-Your answers should be:
-1. Accurate and based only on the given context
-2. Concise and directly answering the question
-3. If the answer is not in the context, say "The answer is not found in the provided context."
-"""
+        # Simple prompt matching SETR paper (Figure 4, Page 13)
+        # No complex instructions, no word limits - just direct question answering
+        system_prompt = "You are a helpful assistant that answers questions based on the provided documents."
 
-        # 사용자 프롬프트
-        user_prompt = f"""Based on the following context, please answer the question.
+        # User prompt - minimal and direct (following paper's style)
+        # Added instruction for brief answers to avoid long explanations
+        user_prompt = f"""{context}
 
-Context:
-{context}
+Based on these texts, answer the following question.
+Provide only a brief, direct answer (single word, name, or short phrase).
+Do not provide explanations unless necessary.
 
-Question: {question}
+Q: {question}
+A:"""
 
-Answer:"""
-
-        # GPT API 호출
-        start_time = time.time()
-
-        response = self.client.chat.completions.create(
-            model=self.model_name,
-            messages=[
+        # GPT-5-nano has different parameter requirements
+        completion_params = {
+            "model": self.model_name,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
-            ],
-            max_tokens=150,  # 답변 길이 제한
-            temperature=0.1,  # 낮은 온도로 일관성 있는 답변
-            top_p=0.9,
-            frequency_penalty=0.0,
-            presence_penalty=0.0
-        )
+            ]
+        }
 
-        # 응답 추출
-        answer = response.choices[0].message.content.strip()
-
-        # 토큰 및 비용 계산
-        tokens_used = response.usage.total_tokens if response.usage else 0
-
-        # 대략적인 비용 계산 (달러)
-        if self.model_name == "gpt-3.5-turbo":
-            cost = tokens_used * 0.000001  # $0.001 per 1K tokens
-        elif self.model_name.startswith("gpt-4"):
-            cost = tokens_used * 0.00003   # $0.03 per 1K tokens
+        # Use max_completion_tokens for newer models, max_tokens for older ones
+        if "gpt-5" in self.model_name or "gpt-4o" in self.model_name:
+            # GPT-5-nano uses reasoning tokens internally, need much more budget
+            # reasoning_tokens + answer_tokens = max_completion_tokens
+            # For short answers, reasoning might use 300-500 tokens
+            completion_params["max_completion_tokens"] = 1500  # Increased to accommodate reasoning
+            # GPT-5-nano only supports default temperature (1.0)
+            # Don't set temperature, top_p, frequency_penalty, presence_penalty
+        elif "llama" in self.model_name.lower():
+            # Llama models (Lambda API)
+            # Use same budget as GPT models for fair comparison
+            completion_params["max_tokens"] = 1000  # Increased for fair comparison
+            completion_params["temperature"] = 0.1
+            completion_params["top_p"] = 0.9
         else:
-            cost = 0.0
+            # Other OpenAI models
+            completion_params["max_tokens"] = 300  # Increased from 150
+            completion_params["temperature"] = 0.1
+            completion_params["top_p"] = 0.9
+            completion_params["frequency_penalty"] = 0.0
+            completion_params["presence_penalty"] = 0.0
 
-        elapsed_time = time.time() - start_time
-        print(f"  GPT 답변 생성: {elapsed_time:.2f}초, {tokens_used} 토큰, ${cost:.4f}")
+        # 재시도 로직 포함 (강화된 버전)
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                # GPT API 호출
+                start_time = time.time()
+                response = self.client.chat.completions.create(**completion_params)
 
-        return answer, tokens_used, cost
+                # 응답 추출
+                answer = response.choices[0].message.content.strip()
+
+                # 토큰 및 비용 계산
+                tokens_used = response.usage.total_tokens if response.usage else 0
+
+                # 대략적인 비용 계산 (달러)
+                if self.model_name == "gpt-3.5-turbo":
+                    cost = tokens_used * 0.000001  # $0.001 per 1K tokens
+                elif self.model_name.startswith("gpt-4"):
+                    cost = tokens_used * 0.00003   # $0.03 per 1K tokens
+                else:
+                    cost = 0.0
+
+                elapsed_time = time.time() - start_time
+                # Only print on success
+                if attempt == 0:
+                    print(f"  [OK] GPT answer: {elapsed_time:.2f}s, {tokens_used} tokens, ${cost:.4f}")
+                else:
+                    print(f"  [OK] GPT answer (retry {attempt}): {elapsed_time:.2f}s, {tokens_used} tokens, ${cost:.4f}")
+
+                return answer, tokens_used, cost
+
+            except Exception as e:
+                last_error = e
+                error_msg = str(e).lower()
+                error_type = type(e).__name__
+
+                # Print detailed error info
+                if attempt < max_retries - 1:
+                    print(f"  [WARNING] Attempt {attempt + 1}/{max_retries} failed: {error_type}")
+                    print(f"     Error message: {str(e)[:100]}")
+
+                # Determine if error is retryable
+                is_retryable = False
+                wait_time = 2.0 * (attempt + 1)  # Default exponential backoff
+
+                # Connection errors: ALWAYS retry
+                if 'connection' in error_msg or 'timeout' in error_msg or 'timed out' in error_msg:
+                    is_retryable = True
+                    wait_time = 3.0 * (attempt + 1)
+                    print(f"     -> Connection issue detected, will retry")
+
+                # API errors that should retry
+                elif 'apierror' in error_type.lower() or 'api' in error_type.lower():
+                    is_retryable = True
+                    wait_time = 2.0 * (attempt + 1)
+                    print(f"     -> API error detected, will retry")
+
+                # Rate limit: much longer wait (60s base)
+                elif 'rate limit' in error_msg or '429' in error_msg or 'rate' in error_msg:
+                    is_retryable = True
+                    wait_time = 60.0 * (attempt + 1)  # 60s, 120s, 180s for rate limits
+                    print(f"     -> Rate limit detected, waiting {wait_time:.0f}s before retry")
+
+                # Server errors (5xx): retry
+                elif '500' in error_msg or '502' in error_msg or '503' in error_msg or '504' in error_msg:
+                    is_retryable = True
+                    wait_time = 5.0 * (attempt + 1)
+                    print(f"     -> Server error detected, will retry")
+
+                # Network errors
+                elif 'network' in error_msg or 'dns' in error_msg or 'unreachable' in error_msg:
+                    is_retryable = True
+                    wait_time = 4.0 * (attempt + 1)
+                    print(f"     -> Network error detected, will retry")
+
+                # Authentication errors: DO NOT retry (will fail again)
+                elif 'auth' in error_msg or 'unauthorized' in error_msg or '401' in error_msg or 'api key' in error_msg:
+                    print(f"     -> Authentication error - NOT retrying")
+                    raise
+
+                # Invalid request errors: DO NOT retry
+                elif 'invalid' in error_msg or '400' in error_msg:
+                    print(f"     -> Invalid request - NOT retrying")
+                    raise
+
+                # Unknown errors: try once more
+                else:
+                    print(f"     -> Unknown error type - will try once more")
+                    is_retryable = True
+
+                # Execute retry logic
+                if is_retryable and attempt < max_retries - 1:
+                    print(f"  [RETRY] Retrying in {wait_time:.1f}s... ({attempt + 2}/{max_retries})")
+                    time.sleep(wait_time)
+                    continue
+                elif not is_retryable:
+                    # Non-retryable error
+                    print(f"  [ERROR] Non-retryable error: {error_type}")
+                    raise
+
+        # All retries failed
+        print(f"  [ERROR] All {max_retries} retry attempts failed")
+        raise last_error if last_error else Exception("API call failed after all retries")
 
     def _fallback_extraction(self, question: str, context: str) -> str:
         """GPT API 실패 시 간단한 추출 기반 답변"""

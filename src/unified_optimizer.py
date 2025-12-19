@@ -18,6 +18,9 @@ from .data_structures import Document, IRI, SetSelectionResult
 from .objective_function_v2 import RigorousObjectiveFunction
 from .fl_greedy import FacilityLocationGreedy, AdvancedFLGreedy
 from .fl_greedy_rigorous import RigorousFacilityLocationGreedy
+from .fl_greedy_improved import ImprovedFLGreedy
+from .fl_greedy_recall_fix import RecallOptimizedFLGreedy
+from .fl_iri_based import IRIBasedSetSelection
 from .config import OptimizationConfig
 
 
@@ -29,16 +32,47 @@ class UnifiedOptimizer:
     3. Hybrid approach for balanced optimization
     """
 
-    def __init__(self, config: OptimizationConfig):
+    def __init__(self, config: OptimizationConfig, mode: str = 'fixed', rl_model_path: Optional[str] = None):
+        """
+        Initialize UnifiedOptimizer
+
+        Args:
+            config: Optimization configuration
+            mode: 'fixed' (default, use fixed parameters) or 'rl' (use learned policy)
+            rl_model_path: Path to RL model (required if mode='rl')
+        """
         self.config = config
+        self.mode = mode
+        self.rl_model_path = rl_model_path
 
-        # Initialize different solvers
-        self.fl_solver = FacilityLocationGreedy(config)
-        self.advanced_fl = AdvancedFLGreedy(config)
-        self.rigorous_fl = RigorousFacilityLocationGreedy(config)  # New rigorous version
-        self.objective_fn = RigorousObjectiveFunction(config)
+        # Initialize different solvers based on mode
+        if mode == 'fixed':
+            # Traditional mode with fixed parameters
+            self.fl_solver = FacilityLocationGreedy(config)
+            self.advanced_fl = AdvancedFLGreedy(config)
+            self.rigorous_fl = RigorousFacilityLocationGreedy(config)
+            self.improved_fl = ImprovedFLGreedy(config)  # Coverage-driven
+            self.recall_optimized_fl = RecallOptimizedFLGreedy(config)  # Recall-optimized (Two-stage)
+            self.iri_based_fl = IRIBasedSetSelection(config)  # NEW: IRI-based Set Selection (논문 SetR 모사)
+            self.objective_fn = RigorousObjectiveFunction(config)
+            logger.info("Initialized Unified Optimizer in FIXED mode")
+            logger.info("  Available methods: fl_greedy, fl_improved, fl_recall_optimized, fl_iri_based, fl_rigorous, fl_clustered, hybrid, adaptive_fl")
 
-        logger.info("Initialized Unified Optimizer with rigorous FL")
+        elif mode == 'rl':
+            # RL mode with learned policy
+            if rl_model_path is None:
+                raise ValueError("rl_model_path required for mode='rl'")
+
+            from .rl_set_selector import RLSetSelector
+
+            self.rl_selector = RLSetSelector(
+                model_path=rl_model_path,
+                encoder=config.encoder if hasattr(config, 'encoder') else None
+            )
+            logger.info(f"Initialized Unified Optimizer in RL mode with model: {rl_model_path}")
+
+        else:
+            raise ValueError(f"Unknown mode: {mode}. Must be 'fixed' or 'rl'")
 
     def optimize(
         self,
@@ -46,7 +80,8 @@ class UnifiedOptimizer:
         iri: IRI,
         history: Optional[List[Document]] = None,
         k: Optional[int] = None,
-        method: Optional[str] = None
+        method: Optional[str] = None,
+        query: Optional[str] = None
     ) -> SetSelectionResult:
         """
         Main optimization entry point with automatic method selection
@@ -57,6 +92,7 @@ class UnifiedOptimizer:
             history: Conversation history
             k: Number of documents to select
             method: Optimization method (auto-selected if None)
+            query: Query string (required if mode='rl')
 
         Returns:
             SetSelectionResult with selected documents and scores
@@ -64,6 +100,26 @@ class UnifiedOptimizer:
         if k is None:
             k = self.config.final_select_k
 
+        # RL mode has priority
+        if self.mode == 'rl':
+            if query is None:
+                raise ValueError("query parameter required for RL mode")
+
+            logger.info(f"Using RL mode with model: {self.rl_model_path}")
+            start_time = time.time()
+
+            selected, stats = self.rl_selector.select(
+                query=query,
+                candidates=candidates,
+                iri=iri,
+                k=k,
+                history=history
+            )
+
+            # Convert to SetSelectionResult format
+            return self._make_result(selected, stats, time.time() - start_time)
+
+        # Fixed mode (original behavior)
         if method is None:
             method = self._select_method(candidates, iri, k)
 
@@ -73,7 +129,19 @@ class UnifiedOptimizer:
 
         # Route to appropriate solver
         if method == "fl_greedy":
-            selected, stats = self.fl_solver.solve(candidates, iri, k, history)
+            selected, stats = self.fl_solver.solve(candidates, iri, k, history, query=query)
+
+        elif method == "fl_improved":
+            # Coverage-driven improved FL
+            selected, stats = self.improved_fl.solve(candidates, iri, k, history, query=query)
+
+        elif method == "fl_recall_optimized":
+            # Recall-optimized with two-stage selection
+            selected, stats = self.recall_optimized_fl.solve(candidates, iri, k, history, query=query)
+
+        elif method == "fl_iri_based":
+            # NEW: IRI-based Set Selection (논문 SetR 알고리즘 모사)
+            selected, stats = self.iri_based_fl.solve(candidates, iri, k, history, query=query)
 
         elif method == "fl_rigorous":
             # Use mathematically rigorous FL
@@ -86,17 +154,17 @@ class UnifiedOptimizer:
 
         elif method == "hybrid":
             selected, stats = self._hybrid_optimization(
-                candidates, iri, k, history
+                candidates, iri, k, history, query
             )
 
         elif method == "adaptive_fl":
             selected, stats = self._adaptive_fl(
-                candidates, iri, k, history
+                candidates, iri, k, history, query
             )
 
         else:
-            # Fallback to rigorous FL for better guarantees
-            selected, stats = self.rigorous_fl.solve(candidates, iri, k, history)
+            # Fallback to IRI-based set selection (true set selection)
+            selected, stats = self.iri_based_fl.solve(candidates, iri, k, history, query=query)
 
         # Compute final scores using rigorous objective
         final_scores = self.objective_fn.compute(selected, iri, history, verbose=True)
@@ -142,20 +210,27 @@ class UnifiedOptimizer:
             # Complex multi-aspect, multi-modal: hybrid
             return "hybrid"
 
+        elif k >= 3 and k <= 10:
+            # Standard QA (k=3-10): use IRI-based set selection
+            # This is the RECOMMENDED method for HotpotQA, ASQA, etc.
+            # Reason: True set selection based on information requirements (논문 SetR 모사)
+            return "fl_iri_based"
+
         elif n < 100 and num_aspects > 3:
             # Small-medium with complex query: use rigorous FL
             return "fl_rigorous"
 
         else:
-            # Standard cases: rigorous FL for better guarantees
-            return "fl_rigorous"
+            # Fallback: IRI-based set selection (true set selection)
+            return "fl_iri_based"
 
     def _hybrid_optimization(
         self,
         candidates: List[Document],
         iri: IRI,
         k: int,
-        history: Optional[List[Document]] = None
+        history: Optional[List[Document]] = None,
+        query: Optional[str] = None
     ) -> Tuple[Set[Document], Dict]:
         """
         Hybrid approach: FL for initial selection, then refinement with diversity
@@ -163,7 +238,7 @@ class UnifiedOptimizer:
         # Phase 1: Use FL to get initial coverage-focused selection
         k_initial = min(k * 2, len(candidates))  # Select more initially
         initial_selected, fl_stats = self.fl_solver.solve(
-            candidates, iri, k_initial, history
+            candidates, iri, k_initial, history, query=query
         )
 
         # Phase 2: Refine selection for diversity using DPP-style scoring
@@ -278,7 +353,8 @@ class UnifiedOptimizer:
         candidates: List[Document],
         iri: IRI,
         k: int,
-        history: Optional[List[Document]] = None
+        history: Optional[List[Document]] = None,
+        query: Optional[str] = None
     ) -> Tuple[Set[Document], Dict]:
         """
         Adaptive FL that adjusts parameters based on intermediate results
@@ -288,7 +364,7 @@ class UnifiedOptimizer:
         self.fl_solver.alpha = 0.9
 
         # Initial solution
-        selected, stats = self.fl_solver.solve(candidates, iri, k, history)
+        selected, stats = self.fl_solver.solve(candidates, iri, k, history, query=query)
 
         # Check coverage quality
         coverage = stats.get("coverage", 0)
@@ -300,7 +376,7 @@ class UnifiedOptimizer:
             self.fl_solver.connection_threshold = 0.2  # Lower threshold
             self.fl_solver.alpha = 0.5  # Less redundancy penalty
 
-            selected, stats = self.fl_solver.solve(candidates, iri, k, history)
+            selected, stats = self.fl_solver.solve(candidates, iri, k, history, query=query)
             stats["adaptive_adjustment"] = "relaxed_constraints"
 
         elif coverage > 0.9:
@@ -309,7 +385,7 @@ class UnifiedOptimizer:
 
             # Use hybrid approach for diversity
             selected, hybrid_stats = self._hybrid_optimization(
-                candidates, iri, k, history
+                candidates, iri, k, history, query
             )
             stats.update(hybrid_stats)
             stats["adaptive_adjustment"] = "diversity_focus"

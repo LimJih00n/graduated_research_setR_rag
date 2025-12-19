@@ -297,6 +297,12 @@ class UnifiedCorpusManager:
         """
         logger.info(f"Performing hybrid search with alpha={alpha}")
 
+        # TEMPORARY: Skip BM25 for performance (taking 3+ hours)
+        import os
+        if os.environ.get('SKIP_BM25', 'false').lower() == 'true':
+            logger.warning("BM25 disabled for performance - using Cohere only")
+            return self._single_search('cohere', query, k)
+
         # Get results from both retrievers
         cohere_results = []
         bm25_results = []

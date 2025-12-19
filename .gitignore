@@ -1,4 +1,9 @@
-# Python
+# ==========================
+# SetSelection MultiModal RAG
+# .gitignore for graduation research project
+# ==========================
+
+# ===== Python =====
 __pycache__/
 *.py[cod]
 *$py.class
@@ -23,36 +28,46 @@ wheels/
 .installed.cfg
 *.egg
 
-# Environment variables
+# ===== Environment variables =====
 .env
 .env.local
 .env.production
-*.env
 
-# API Keys and Secrets
+# ===== API Keys and Secrets =====
 *_api_key*
 *_secret*
 config/secrets.json
 
-# IDE
+# ===== IDE =====
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
 
-# Jupyter Notebook
-.ipynb_checkpoints
+# ===== Jupyter Notebook =====
+.ipynb_checkpoints/
 
-# Data
-datasets/
-data/
-*.json
-*.jsonl
-*.csv
-*.tsv
+# ===== Large Data Files =====
+# Data files (too large for git)
 *.pkl
 *.pickle
+*.npy
+*.npz
+*.h5
+*.hdf5
+
+# Compressed files
+*.zip
+*.tar.gz
+*.gz
+*.7z
+*.rar
+
+# Index files
+*.faiss
+*.index
+*.idx
 
 # Model files
 *.pt
@@ -61,12 +76,38 @@ data/
 *.ckpt
 *.safetensors
 
-# Logs
-*.log
-logs/
-runs/
+# ===== Large Directories (Data & Results) =====
+# Main datasets directory (4GB+)
+datasets/
 
-# Cache
+# Corpus data
+corpus/
+
+# Search indices (FAISS, BM25)
+indices/
+
+# External datasets
+ml-qrecc/
+MMCoQA/
+orconvqa-release/
+
+# ===== Experiment Results =====
+results/
+experiment_results/
+exp_rcs_rag/
+exp_real/
+temp_results_*/
+record/
+worklog/
+
+# ===== Experiment notebooks & checks =====
+colab_bge_large_experiment/
+check_structure/
+
+# ===== Archive =====
+archive_old_files/
+
+# ===== Cache =====
 .cache/
 cache/
 chroma_db/
@@ -74,26 +115,20 @@ chroma_db/
 corpus_cache/
 candidates/
 
-# Results
-results/
-outputs/
-*_results.json
-*_experiment_results.json
+# ===== Logs =====
+*.log
+logs/
+runs/
 
-# OS
+# ===== OS =====
 .DS_Store
 Thumbs.db
-
-# Large data directories
-wikipedia/
-corpus/
-indices/
-worklog/
-
-# Index files
-*.faiss
-*.idx
-
-# Test and temporary files
 nul
-test_*.py
+
+# ===== Papers (optional - comment out if you want to include) =====
+papers/
+
+# ===== Temporary files =====
+*.tmp
+*.temp
+*.bak

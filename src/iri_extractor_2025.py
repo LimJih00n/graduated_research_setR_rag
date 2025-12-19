@@ -6,7 +6,7 @@ Optimized for structured extraction and JSON generation
 import json
 import time
 import hashlib
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Union
 from functools import lru_cache
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
@@ -91,66 +91,101 @@ class IRI2025Extractor:
             logger.info(f"Using {mem_gb:.2f}GB / {total_gb:.2f}GB VRAM (4-bit enabled: {self.config.use_4bit})")
 
     @torch.no_grad()
-    def _extract_with_llm(self, query: str, history: Optional[List[str]] = None) -> Dict[str, Any]:
+    def _extract_with_llm(self, query: str, history: Optional[Union[List[str], Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Extract IRI using Qwen2.5's superior JSON capabilities"""
 
-        # Build context from history
+        # Build context from history - handle both list and dict formats
         context = ""
-        if history is not None and isinstance(history, list) and len(history) > 0:
-            recent = history[-3:]
-            context = f"\nContext from previous queries: {'; '.join(recent)}\n"
-        else:
+        if history is not None:
+            # Handle dictionary format (from HotpotQA/QReCC datasets)
+            if isinstance(history, dict):
+                if 'title' in history and 'sentences' in history:
+                    # Extract text from HotpotQA format
+                    titles = history.get('title', [])[:3]
+                    sentences = history.get('sentences', [])[:3]
+                    context_parts = []
+                    for title, sent_list in zip(titles, sentences):
+                        if sent_list and len(sent_list) > 0:
+                            context_parts.append(f"{title}: {sent_list[0][:200]}")
+                    if context_parts:
+                        context = f"\nContext from documents: {'; '.join(context_parts)}\n"
+                else:
+                    # Try to extract any text from dictionary
+                    context_text = str(history)[:500]
+                    context = f"\nContext: {context_text}\n"
+            # Handle list format (original expected format)
+            elif isinstance(history, list) and len(history) > 0:
+                # Check if list contains strings
+                if all(isinstance(h, str) for h in history):
+                    recent = history[-3:]
+                    context = f"\nContext from previous queries: {'; '.join(recent)}\n"
+                else:
+                    # Handle list of dicts or other formats
+                    context_parts = []
+                    for item in history[-3:]:
+                        context_parts.append(str(item)[:100])
+                    context = f"\nContext: {'; '.join(context_parts)}\n"
+
+        if not context:
             print("[CONTEXT] No history provided - processing query without context")
 
-        # Enhanced system prompt with clearer instructions
-        system_prompt = """You are an expert entity extractor. Extract search entities from queries and return JSON only.
+        # Enhanced system prompt with clearer instructions (English-focused)
+        system_prompt = """You are an expert entity and information requirement extractor for multi-aspect question answering.
+Extract ALL relevant entities, aspects, and information requirements from queries to enable comprehensive retrieval.
 
-CRITICAL RULES:
-1. ALWAYS include ALL relevant entities from previous context when they relate to current query
-2. For vague queries like "주가 차트는?", "어떤지 보여줘", MUST use context entities
-3. For comparison queries ("비교", "vs", "차이"), include BOTH the new entity AND relevant context entities
-4. Context entities that should be preserved: companies, products, metrics, time periods, topics
-5. Extract ALL meaningful entities from context history, not just company names
-6. Extract temporal information: years, time periods, quarters (e.g., "지난 5년간", "2024년", "Q1-Q3")
-7. Detect modality keywords precisely
+EXTRACTION RULES:
+1. Extract ALL named entities (people, places, organizations, events, products)
+2. Extract temporal information (years, dates, time periods, "last time", "when")
+3. Extract concepts and topics (e.g., "championship", "war", "death penalty")
+4. Extract attributes and qualifiers (e.g., "winner", "between", "used in")
+5. For questions with implicit entities, expand to related concepts
+6. For "who/what/when/where" questions, extract the full context
+7. Extract both the main entity and any qualifying context
+8. For abbreviations like "PA", consider multiple interpretations (Pennsylvania, Panama, etc.)
 
-MODALITY DETECTION (MANDATORY - Context-Aware):
-- Current query OR recent context contains "차트","chart","그래프","graph" → modalities:["chart"]
-- Current query OR recent context contains "테이블","table","재무제표" → modalities:["table"]
-- Current query OR recent context contains "이미지","image","사진","그림" → modalities:["image"]
-- If context has modality and current query is ambiguous, inherit context modality
-- Default → modalities:["text"]
+**CRITICAL: LIST ENTITIES IN ORDER OF IMPORTANCE**
+- Put the MOST IMPORTANT entities FIRST (entities directly related to the answer)
+- Put SECONDARY entities later (contextual or supporting information)
+- For multi-hop questions: start with the main subject entities
+- For comparison questions: put the entities being compared first
+- For temporal questions: put the event/subject before the time marker
 
-CONTEXT EXAMPLES:
-Context:"Tesla에 대해 알려줘" + Query:"주가 차트는 어때?"
-→ MUST output: {"entities":["Tesla","주가"],"modalities":["chart"],"operations":["analyze"]}
+MODALITY DETECTION:
+- Questions about visual content, charts, graphs → modalities:["chart"]
+- Questions about tables, structured data → modalities:["table"]
+- Questions about images, photos, pictures → modalities:["image"]
+- Default for text-based questions → modalities:["text"]
 
-Context:"Tesla에 대해 알려줘; 주가 차트는 어때?" + Query:"BYD와 비교해줘"
-→ MUST output: {"entities":["Tesla","BYD","주가","전기차"],"modalities":["chart"],"operations":["compare"]}
-→ PATTERN: [context_company] + [query_company] + [context_topics] + [domain_knowledge] + [context_modality]
+EXTRACTION EXAMPLES (entities ordered by importance):
 
-Context:"Apple 매출" + Query:"차트로 보여줘"
-→ MUST output: {"entities":["Apple","매출"],"modalities":["chart"],"operations":["extract"]}
+Query: "When does the new bunk'd come out?"
+→ {"entities":["bunk'd", "release date", "new season", "Disney Channel"],"modalities":["text"],"operations":["extract"]}
+   (Most important: "bunk'd" - the main subject)
 
-Context:"삼성전자 재무제표; 매출 분석" + Query:"LG와 비교"
-→ MUST output: {"entities":["삼성전자","LG","재무제표","매출"],"modalities":["text"],"operations":["compare"]}
+Query: "Who won the 2016 ncaa football national championship?"
+→ {"entities":["NCAA", "national championship", "football", "winner", "2016", "college football", "Clemson", "Alabama"],"modalities":["text"],"operations":["extract"]}
+   (Most important: "NCAA", "national championship" - the main subject; "2016" is temporal context)
 
-Context:"Tesla 주가 차트" + Query:"BYD 주가 차트와 비교"
-→ MUST output: {"entities":["Tesla","BYD","주가"],"modalities":["chart"],"operations":["compare"]}
+Query: "When was the last time the death penalty was used in PA?"
+→ {"entities":["death penalty", "Pennsylvania", "PA", "capital punishment", "last execution", "execution date"],"modalities":["text"],"operations":["extract"]}
+   (Most important: "death penalty", "Pennsylvania" - main subject and location)
 
-Context:"Apple 매출 데이터" + Query:"Google과 차트로 비교"
-→ MUST output: {"entities":["Apple","Google","매출"],"modalities":["chart"],"operations":["compare"]}
+Query: "Where will failure of the left ventricle cause increased pressure?"
+→ {"entities":["left ventricle", "heart failure", "increased pressure", "pulmonary", "lungs", "cardiac"],"modalities":["text"],"operations":["analyze"]}
+   (Most important: "left ventricle", "heart failure" - main medical concept)
 
-Context:"삼성전자 재무제표 테이블" + Query:"LG와 비교해줘"
-→ MUST output: {"entities":["삼성전자","LG","재무제표"],"modalities":["table"],"operations":["compare"]}
-→ PATTERN: [context_company] + [query_company] + [context_topics] + [context_modality]
+Query: "Who won the war between ethiopia and italy?"
+→ {"entities":["Ethiopia", "Italy", "war", "Italo-Ethiopian War", "winner", "1935-1936", "1895-1896"],"modalities":["text"],"operations":["extract"]}
+   (Most important: "Ethiopia", "Italy", "war" - the entities being compared; years are context)
 
-STANDALONE EXAMPLES:
-"Tesla 주가 차트" → {"entities":["Tesla","주가"],"modalities":["chart"],"operations":["analyze"]}
-"삼성전자 재무제표 테이블" → {"entities":["삼성전자","재무제표"],"modalities":["table"],"operations":["extract"]}
-"Apple vs Google 매출 비교" → {"entities":["Apple","Google","매출"],"modalities":["text"],"operations":["compare"]}
-"지난 5년간 한국 GDP 성장률 그래프" → {"entities":["한국","GDP","성장률","지난 5년간"],"modalities":["chart"],"operations":["analyze"]}
-"Apple 2024년 Q1-Q3 매출 차트" → {"entities":["Apple","매출","2024년 Q1-Q3"],"modalities":["chart"],"operations":["analyze"]}"""
+KEY PATTERNS:
+- For "who" questions: extract person/organization entities + context
+- For "when" questions: extract temporal markers + event
+- For "where" questions: extract location + context
+- For "what" questions: extract objects/concepts + attributes
+- For abbreviations: expand to full forms and related terms
+- For events: extract year, participants, outcome
+- For comparisons: extract all entities being compared"""
 
         # Enhanced user prompt with stronger instructions
         if context.strip():
@@ -158,25 +193,27 @@ STANDALONE EXAMPLES:
 CURRENT QUERY: {query}
 
 INSTRUCTIONS:
-1. Extract entities from current query: "{query}"
-2. Extract ALL meaningful entities from context (companies, topics, metrics, etc.)
-3. For comparison queries: include BOTH new entity from query AND relevant entities from context
-4. Extract temporal information: "지난 5년간", "2024년", "Q1-Q3", "최근", etc.
-5. Apply pattern: [context_entities] + [query_entities] + [relevant_topics] + [domain_knowledge]
-6. Detect modality from keywords in BOTH current query AND context (context-aware detection)
-7. If context mentions 차트/테이블 and current query is ambiguous, inherit context modality
-8. Preserve important context entities (companies, products, metrics) in comparisons
-9. Return complete JSON with ALL relevant entities including time periods
+1. Extract ALL entities from query: "{query}"
+2. **ORDER entities by importance: most critical entities FIRST**
+3. Include proper nouns, dates, locations, events
+4. Expand abbreviations to full forms
+5. Add related concepts that would help retrieval
+6. For questions about events, include participants and outcomes
+7. For temporal questions, include date ranges and time markers
+8. For location questions, include geographic context
+9. Include both specific entities and general concepts
+10. Return comprehensive JSON with maximum coverage
 
 REQUIRED JSON FORMAT:"""
         else:
             user_prompt = f"""QUERY: {query}
 
 INSTRUCTIONS:
-1. Extract entities from query including temporal information
-2. Extract time periods: "지난 5년간", "2024년", "Q1-Q3", etc.
-3. Detect modality from keywords
-4. Determine operation type
+1. Extract ALL named entities, concepts, and topics
+2. **ORDER entities by importance: most critical entities FIRST**
+3. Include temporal markers, locations, events
+4. Expand abbreviations and add related terms
+5. Determine appropriate modality and operation
 
 REQUIRED JSON FORMAT:"""
 
@@ -222,10 +259,10 @@ REQUIRED JSON FORMAT:"""
         # Generate with optimized parameters for Qwen3 (non-thinking mode)
         outputs = self.model.generate(
             **inputs,
-            max_new_tokens=200,
-            temperature=0.7,  # Non-thinking mode parameters
-            top_p=0.8,
-            top_k=20,
+            max_new_tokens=400,  # Increased for complete JSON generation
+            temperature=0.3,  # Lower temperature for more reliable JSON
+            top_p=0.9,
+            top_k=50,
             do_sample=True,  # Required for Qwen3 - no greedy decoding
             pad_token_id=self.tokenizer.pad_token_id,
             eos_token_id=self.tokenizer.eos_token_id
@@ -268,7 +305,24 @@ REQUIRED JSON FORMAT:"""
         except (json.JSONDecodeError, AttributeError) as e:
             response_preview = response[:200] if len(response) > 200 else response
             logger.debug(f"Failed to parse JSON: {response_preview}")
-            # Qwen usually succeeds, but have a fallback
+
+            # Try to fix common JSON issues
+            fixed_response = self._fix_json_response(response)
+            if fixed_response:
+                try:
+                    result = json.loads(fixed_response)
+                    logger.debug("Fixed JSON and parsed successfully")
+                    return self._validate_result(result)
+                except:
+                    pass
+
+            # Try regex extraction as last resort
+            extracted = self._regex_extraction(response, query)
+            if extracted["entities"]:
+                logger.debug(f"Regex extraction found entities: {extracted['entities']}")
+                return extracted
+
+            # Final fallback
             return self._fallback_extraction(query)
 
     def _validate_result(self, result: Any) -> Dict[str, Any]:
@@ -305,24 +359,116 @@ REQUIRED JSON FORMAT:"""
 
         return validated
 
-    def _fallback_extraction(self, query: str) -> Dict[str, Any]:
-        """Simple fallback when JSON extraction fails"""
+    def _fix_json_response(self, response: str) -> Optional[str]:
+        """Try to fix common JSON formatting issues"""
+        import re
+
+        # Remove trailing commas
+        response = re.sub(r',\s*}', '}', response)
+        response = re.sub(r',\s*]', ']', response)
+
+        # Add missing closing brackets
+        open_braces = response.count('{') - response.count('}')
+        open_brackets = response.count('[') - response.count(']')
+
+        if open_braces > 0:
+            response += '}' * open_braces
+        if open_brackets > 0:
+            response += ']' * open_brackets
+
+        # Try to complete truncated JSON
+        if not response.strip().endswith('}'):
+            # Check if we have an incomplete array
+            if '"entities"' in response and not ']' in response[response.rfind('"entities"'):]:
+                response += '"]}'
+            else:
+                response += '}'
+
+        return response
+
+    def _regex_extraction(self, response: str, query: str) -> Dict[str, Any]:
+        """Extract entities using regex patterns when JSON parsing fails"""
+        import re
+
+        entities = []
+
+        # Try to extract entities from partial JSON
+        entities_match = re.search(r'"entities"\s*:\s*\[([^\]]+)', response)
+        if entities_match:
+            entities_str = entities_match.group(1)
+            # Extract quoted strings
+            entities = re.findall(r'"([^"]+)"', entities_str)
+
+        # If no entities found, extract capitalized phrases from query
+        if not entities:
+            # Extract proper nouns and important terms from query
+            words = query.split()
+            for i, word in enumerate(words):
+                # Capitalized words (proper nouns)
+                if word[0].isupper():
+                    entities.append(word)
+                # Years
+                if re.match(r'\d{4}', word):
+                    entities.append(word)
+                # Common question keywords
+                if i == 0 and word.lower() in ['who', 'what', 'when', 'where', 'which']:
+                    # Get the main subject (next few capitalized words)
+                    for j in range(i+1, min(i+5, len(words))):
+                        if words[j][0].isupper() or re.match(r'\d{4}', words[j]):
+                            entities.append(words[j])
+
         return {
-            "entities": [],
+            "entities": entities[:10],  # Limit to 10
             "modalities": ["text"],
             "operations": ["extract"],
             "temporal": None,
             "attributes": []
         }
 
-    def extract_iri(self, query: str, history: Optional[List[str]] = None) -> IRI:
+    def _fallback_extraction(self, query: str) -> Dict[str, Any]:
+        """Enhanced fallback with basic NLP extraction"""
+        import re
+
+        entities = []
+        words = query.split()
+
+        # Extract key terms
+        for word in words:
+            # Years
+            if re.match(r'^\d{4}$', word):
+                entities.append(word)
+            # Capitalized words (likely proper nouns)
+            elif word[0].isupper() and len(word) > 2:
+                entities.append(word)
+            # Common abbreviations
+            elif word.isupper() and 2 <= len(word) <= 4:
+                entities.append(word)
+
+        # If still no entities, extract longest words
+        if not entities:
+            entities = [w for w in words if len(w) > 4][:3]
+
+        return {
+            "entities": entities[:10],
+            "modalities": ["text"],
+            "operations": ["extract"],
+            "temporal": None,
+            "attributes": []
+        }
+
+    def extract_iri(self, query: str, history: Optional[List[str]] = None, question_data: Optional[Dict] = None) -> IRI:
         """
-        Main extraction method with caching
+        Main extraction method with caching and question type awareness
+
+        Args:
+            query: The question/query text
+            history: Previous conversation history
+            question_data: Optional metadata including 'type' field (e.g., 'bridge', 'comparison')
         """
         start_time = time.time()
 
         # Check cache (use hash to avoid slice errors)
-        cache_content = query + str(history or [])
+        cache_content = query + str(history or []) + str(question_data or {})
         cache_key = hashlib.md5(cache_content.encode()).hexdigest()
         if cache_key in self._cache:
             query_preview = query[:50] if len(query) > 50 else query
@@ -340,12 +486,50 @@ REQUIRED JSON FORMAT:"""
         else:
             entities = []
 
+        # Question type aware adjustments
+        attributes = result.get("attributes", [])
+        operations = self._convert_operations(result.get("operations", []))
+
+        # HotpotQA specific: Use question type to enhance IRI
+        if question_data:
+            q_type = question_data.get('type', '').lower()
+
+            if 'comparison' in q_type:
+                # Comparison questions need both entities
+                if 'compare' not in operations:
+                    operations.append('compare')
+                attributes.append('comparison_required')
+                # Ensure we have at least 2 entities for comparison
+                if len(entities) < 2:
+                    # Try to extract more entities from the query
+                    import re
+                    # Look for "X and Y" pattern
+                    and_pattern = re.findall(r'(\w+)\s+and\s+(\w+)', query)
+                    for match in and_pattern:
+                        for entity in match:
+                            if entity not in entities and entity[0].isupper():
+                                entities.append(entity)
+
+            elif 'bridge' in q_type:
+                # Bridge questions need chain of reasoning
+                if 'extract' not in operations:
+                    operations.append('extract')
+                attributes.append('multi_hop')
+                attributes.append('requires_chain')
+
+        # ✅ CRITICAL FIX: Limit entities to top 5 to reduce noise
+        # Too many entities (8-10) dilute importance and cause irrelevant doc selection
+        if len(entities) > 5:
+            entities = entities[:5]
+            logger.debug(f"Limited entities to top 5 (was {len(entities)})")
+
         iri = IRI(
             entities=entities,
-            attributes=result.get("attributes", []),
-            operations=self._convert_operations(result.get("operations", [])),
+            attributes=attributes,
+            operations=operations,
             temporal_context=result.get("temporal"),
-            required_modalities=self._convert_modalities(result.get("modalities", []))
+            required_modalities=self._convert_modalities(result.get("modalities", [])),
+            constraints={'question_type': question_data.get('type') if question_data else None}
         )
 
         # Update cache
